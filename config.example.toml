@@ -1,0 +1,10 @@
+source_file = "raw/main.jsonl"
+database_file = "processed/galastats.sqlite"
+report_file = "processed/import-report.json"
+log_level = "INFO"
+
+[[target_groups]]
+source = "signal"
+chat_id = "REPLACE_WITH_SIGNAL_CHAT_ID"
+known_names = ["REPLACE_WITH_GROUP_NAME"]
+enabled = true
