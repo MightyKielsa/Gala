@@ -1,0 +1,6 @@
+
+/raw/
+/processed/
+*.sqlite
+*.sqlite3
+*.db
