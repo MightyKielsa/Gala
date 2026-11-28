@@ -20,25 +20,57 @@ def now() -> str:
 def connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys = ON")
-    version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version == 0:
-        db.executescript(Path(__file__).with_name("schema.sql").read_text(encoding="utf-8"))
-    elif version == 1:
-        db.executescript("""PRAGMA secure_delete = ON;
-            BEGIN;
-            ALTER TABLE messages ADD COLUMN unsupported INTEGER NOT NULL DEFAULT 0;
-            UPDATE link_previews SET url = NULL;
-            CREATE TABLE system_event_details (
-                message_id TEXT NOT NULL REFERENCES messages(id), ordinal INTEGER NOT NULL,
-                event_type TEXT NOT NULL, PRIMARY KEY(message_id, ordinal));
-            PRAGMA user_version = 2;
-            COMMIT;
-            VACUUM;""")
-    elif version != 2:
-        db.close()
-        raise ValueError(f"Unsupported database schema version: {version}.")
+    try:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys = ON")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version == 0:
+            schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT EXISTS(SELECT 1 FROM sqlite_schema)").fetchone()[0]:
+                raise ValueError("Cannot initialize a non-empty database with schema version 0.")
+            statement = ""
+            for character in schema:
+                statement += character
+                if character == ";" and sqlite3.complete_statement(statement):
+                    db.execute(statement)
+                    statement = ""
+            if statement.strip():
+                raise ValueError("Database schema contains an incomplete SQL statement.")
+            db.commit()
+        elif version in (1, 2):
+            if version == 1:
+                db.execute("PRAGMA secure_delete = ON")
+            db.execute("BEGIN IMMEDIATE")
+            if version == 1:
+                db.execute("ALTER TABLE messages ADD COLUMN unsupported INTEGER NOT NULL DEFAULT 0")
+                db.execute("UPDATE link_previews SET url = NULL")
+                db.execute("""CREATE TABLE system_event_details (
+                    message_id TEXT NOT NULL REFERENCES messages(id), ordinal INTEGER NOT NULL,
+                    event_type TEXT NOT NULL, PRIMARY KEY(message_id, ordinal))""")
+            db.execute("""CREATE TABLE system_event_metadata (
+                message_id TEXT PRIMARY KEY REFERENCES messages(id), details_json TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE sticker_metadata (
+                message_id TEXT PRIMARY KEY REFERENCES messages(id), pack_id TEXT, sticker_id INTEGER, emoji TEXT)""")
+            db.execute("ALTER TABLE reactions ADD COLUMN source_sort_order TEXT")
+            db.execute("PRAGMA user_version = 3")
+            db.commit()
+            if version == 1:
+                try:
+                    db.execute("VACUUM")
+                except sqlite3.Error as error:
+                    raise sqlite3.OperationalError(
+                        "Migration to schema version 3 committed, but post-migration VACUUM failed."
+                    ) from error
+        elif version != 3:
+            raise ValueError(f"Unsupported database schema version: {version}.")
+    except (sqlite3.Error, OSError, UnicodeError, ValueError):
+        try:
+            if db.in_transaction:
+                db.rollback()
+        finally:
+            db.close()
+        raise
     return db
 
 
@@ -54,6 +86,7 @@ def _save_identity(db: sqlite3.Connection, adapter: SignalAdapter, identity_id: 
 
 def _save_message(db: sqlite3.Connection, adapter: SignalAdapter, message: Message, run_id: str) -> bool:
     identity_ids = {message.sender_id}
+    identity_ids.update(message.event_identity_ids)
     if message.quote_author_id:
         identity_ids.add(message.quote_author_id)
     identity_ids.update(r.identity_id for r in message.reactions)
@@ -81,6 +114,14 @@ def _save_message(db: sqlite3.Connection, adapter: SignalAdapter, message: Messa
     for i, event_type in enumerate(message.system_event_types):
         db.execute("INSERT INTO system_event_details VALUES (?, ?, ?) ON CONFLICT(message_id, ordinal) DO NOTHING",
                    (message.id, i, event_type))
+    if message.event_metadata is not None:
+        db.execute("""INSERT INTO system_event_metadata VALUES (?, ?)
+                      ON CONFLICT(message_id) DO NOTHING""",
+                   (message.id, json.dumps(message.event_metadata, ensure_ascii=False)))
+    if message.kind == "sticker":
+        db.execute("""INSERT INTO sticker_metadata VALUES (?, ?, ?, ?)
+                      ON CONFLICT(message_id) DO NOTHING""",
+                   (message.id, message.sticker_pack_id, message.sticker_id, message.sticker_emoji))
     db.execute("UPDATE messages SET unsupported=? WHERE id=?", (message.unsupported, message.id))
     if message.kind != "system" and message.direction in ("incoming", "outgoing"):
         db.execute(
@@ -99,8 +140,10 @@ def _save_message(db: sqlite3.Connection, adapter: SignalAdapter, message: Messa
             db.execute("INSERT INTO revision_attachments VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(message_id, revision_ordinal, ordinal) DO NOTHING",
                        (message.id, i, j, a.source_id, a.kind, a.filename, a.mime_type, a.size))
     for i, item in enumerate(message.reactions):
-        db.execute("INSERT INTO reactions VALUES (?, ?, ?, ?, ?) ON CONFLICT(message_id, ordinal) DO NOTHING",
-                   (message.id, i, item.identity_id, item.value, item.timestamp))
+        db.execute("""INSERT INTO reactions VALUES (?, ?, ?, ?, ?, ?)
+                      ON CONFLICT(message_id, ordinal) DO UPDATE SET
+                      source_sort_order = COALESCE(reactions.source_sort_order, excluded.source_sort_order)""",
+                   (message.id, i, item.identity_id, item.value, item.timestamp, item.source_sort_order))
     for i, preview in enumerate(message.link_previews):
         db.execute("INSERT INTO link_previews VALUES (?, ?, ?, ?, ?) ON CONFLICT(message_id, ordinal) DO NOTHING", (message.id, i, *preview))
     for i, (option, votes) in enumerate(message.poll_options):
@@ -290,13 +333,19 @@ def _report(db: sqlite3.Connection, adapter: SignalAdapter, inserted: int, run_i
 
 def import_signal(config: Config) -> dict:
     check_output_paths(config)
+    if config.report.exists() or config.report.is_symlink():
+        raise ValueError("Report output already exists; choose a new report path.")
     adapter = SignalAdapter(config.source, config.targets)
     db = connect(config.database)
     run_id = str(uuid.uuid4())
     target_ids = json.dumps([t.chat_id for t in config.targets])
-    db.execute("INSERT INTO import_runs(id, source_platform, snapshot_id, started_at, input_file, target_group_ids, status) VALUES (?, 'signal', '', ?, ?, ?, 'running')",
-               (run_id, now(), str(config.source), target_ids))
-    db.commit()
+    try:
+        db.execute("INSERT INTO import_runs(id, source_platform, snapshot_id, started_at, input_file, target_group_ids, status) VALUES (?, 'signal', '', ?, ?, ?, 'running')",
+                   (run_id, now(), str(config.source), target_ids))
+        db.commit()
+    except sqlite3.Error:
+        db.close()
+        raise
     try:
         adapter.scan()
         db.execute("BEGIN")
@@ -353,5 +402,6 @@ def import_signal(config: Config) -> dict:
     finally:
         db.close()
     config.report.parent.mkdir(parents=True, exist_ok=True)
-    config.report.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    with config.report.open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     return report

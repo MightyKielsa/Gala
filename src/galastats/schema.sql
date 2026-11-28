@@ -45,6 +45,12 @@ CREATE TABLE system_event_details (
     message_id TEXT NOT NULL REFERENCES messages(id), ordinal INTEGER NOT NULL, event_type TEXT NOT NULL,
     PRIMARY KEY(message_id, ordinal)
 );
+CREATE TABLE system_event_metadata (
+    message_id TEXT PRIMARY KEY REFERENCES messages(id), details_json TEXT NOT NULL
+);
+CREATE TABLE sticker_metadata (
+    message_id TEXT PRIMARY KEY REFERENCES messages(id), pack_id TEXT, sticker_id INTEGER, emoji TEXT
+);
 CREATE TABLE attachments (
     message_id TEXT NOT NULL REFERENCES messages(id), ordinal INTEGER NOT NULL,
     source_attachment_id TEXT, attachment_type TEXT, filename TEXT, mime_type TEXT, size INTEGER,
@@ -63,7 +69,7 @@ CREATE TABLE link_previews (
 CREATE TABLE reactions (
     message_id TEXT NOT NULL REFERENCES messages(id), ordinal INTEGER NOT NULL,
     identity_id TEXT NOT NULL REFERENCES platform_identities(id), value TEXT NOT NULL,
-    timestamp_utc TEXT, PRIMARY KEY(message_id, ordinal)
+    timestamp_utc TEXT, source_sort_order TEXT, PRIMARY KEY(message_id, ordinal)
 );
 CREATE TABLE poll_options (
     message_id TEXT NOT NULL REFERENCES messages(id), ordinal INTEGER NOT NULL,
@@ -95,4 +101,4 @@ CREATE TABLE group_membership_periods (
     participant_platform_identity_id TEXT NOT NULL REFERENCES platform_identities(id),
     joined_at TEXT, left_at TEXT, status TEXT NOT NULL, evidence_status TEXT NOT NULL
 );
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;

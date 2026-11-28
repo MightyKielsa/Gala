@@ -52,9 +52,10 @@ output and the report are private; no command prints message bodies. Validation
 checks JSON and target metadata; the import additionally parses target items.
 The report compares source and stored target counts and includes source facts
 alongside derived history statistics. A name discrepancy is a warning, not a
-reason to reject a chat ID. The report file is written after the database
-transaction commits; a report-write failure is returned as an error and the
-import can be rerun.
+reason to reject a chat ID. Imports refuse to overwrite existing report paths,
+including on reimport: select a new `--report-path` each time. The report file is
+created exclusively after the database transaction commits; a report-write
+failure is returned as an error and the import can be rerun with a new path.
 
 Inspect the database locally using a SQLite client, for example:
 
@@ -107,6 +108,18 @@ stored because they can contain credentials. Attachment files are not copied.
 Source text, filenames, display names and other deliberately retained metadata
 may themselves contain private information.
 
+Database initialization rejects non-empty unversioned databases. The legacy
+version-1 migration removes stored link-preview URLs because they may contain
+credentials. It enables SQLite secure deletion and then runs `VACUUM` after the
+schema transaction commits to remove remnants. SQLite cannot run `VACUUM` inside
+a transaction; if it fails, the migration is already committed and the error
+reports that fact. `VACUUM` can change implicit row IDs. Protect database
+backups and SQLite journal files as private data too.
+Opening a version-2 database with the current importer upgrades its schema to
+version 3; back up the database privately before upgrading. Existing messages
+are preserved. Reimporting the same snapshot with a new report path backfills
+system-event and sticker metadata and reaction sort orders.
+
 Signal has no observed top-level message ID. A message occurrence is identified
 by the SHA-256 fingerprint of the complete immutable input and its line number.
 This distinguishes identical records and gives identical IDs on a repeat import.
@@ -133,11 +146,26 @@ event, it remains a separate observation rather than establishing event order.
 Snapshot-derived status is evidence as of that snapshot, not proof of present
 membership. Authorship alone is not treated as an exact joining date.
 Missing or truncated history cannot establish a full membership timeline.
+Membership observations are identified by their group, identity and evidence
+type, not SQLite's implicit rowid. Reimport can replace snapshot observations
+and change their rowids without changing their stored fields. The membership
+history CLI orders observations by rowid, so their display order can change;
+rowids must not be used as stable identifiers or as historical ordering.
 
 Signal revision text and revision attachment metadata are retained, but
 revision-specific quote, reaction and link-preview history is not currently
 reconstructed. Quotes retain their author, timestamp and text without asserting
-a target match. System-event details beyond the supported name and membership
-events are represented by event type, not a full reconstruction. Historical
-participant display names are not reconstructed. Imported timestamps are UTC;
+a target match. Sticker pack IDs, sticker IDs and emoji are retained when
+available, but sticker pack keys are not. Reaction sort order is retained;
+unknown reaction fields, including removal semantics, are rejected rather than
+misclassified.
+
+System-event metadata retains allowlisted call IDs, states, read flags, source
+and UTC call times, call participants, pin targets and simple-update types.
+Group-update metadata includes known names, descriptions and updaters; explicit
+membership evidence remains in its dedicated tables. Unsupported details are
+flagged and omitted rather than copied wholesale, as raw details may contain
+credentials. Metadata identity references are JSON fields, not enforced foreign
+keys. The raw export remains the source of evidence for omitted details.
+Historical participant display names are not reconstructed. Imported timestamps are UTC;
 calendar reporting must select an explicit display timezone.

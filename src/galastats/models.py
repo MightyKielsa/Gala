@@ -34,6 +34,7 @@ class Reaction:
     identity_id: str
     value: str
     timestamp: str | None
+    source_sort_order: str | None = None
 
 
 @dataclass(frozen=True)
@@ -89,6 +90,11 @@ class Message:
     membership_events: list[MembershipEvent] = field(default_factory=list)
     name_events: list[NameEvent] = field(default_factory=list)
     system_event_types: list[str] = field(default_factory=list)
+    event_metadata: dict[str, object] | None = None
+    event_identity_ids: set[str] = field(default_factory=set)
+    sticker_pack_id: str | None = None
+    sticker_id: int | None = None
+    sticker_emoji: str | None = None
     poll_question: str | None = None
     poll_multiple: bool | None = None
     poll_options: list[tuple[str, list[tuple[str, int]]]] = field(default_factory=list)
